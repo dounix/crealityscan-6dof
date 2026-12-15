@@ -54,6 +54,9 @@ using ClassGetParentFn = Il2CppClass* (*)(Il2CppClass*);
 using ClassIsSubclassOfFn = bool (*)(Il2CppClass*, Il2CppClass*, bool);
 using ClassGetMethodFromNameFn = const MethodInfo* (*)(Il2CppClass*,
                                                        const char*, int);
+using ClassGetMethodsFn = const MethodInfo* (*)(Il2CppClass*, void**);
+using MethodGetParamCountFn = uint32_t (*)(const MethodInfo*);
+using MethodGetParamFn = const Il2CppType* (*)(const MethodInfo*, uint32_t);
 using ClassGetFieldFromNameFn = FieldInfo* (*)(Il2CppClass*, const char*);
 using ClassGetFieldsFn = FieldInfo* (*)(Il2CppClass*, void**);
 using ClassGetTypeFn = const Il2CppType* (*)(Il2CppClass*);
@@ -87,6 +90,9 @@ struct Api {
   ClassGetParentFn class_get_parent = nullptr;
   ClassIsSubclassOfFn class_is_subclass_of = nullptr;
   ClassGetMethodFromNameFn class_get_method_from_name = nullptr;
+  ClassGetMethodsFn class_get_methods = nullptr;
+  MethodGetParamCountFn method_get_param_count = nullptr;
+  MethodGetParamFn method_get_param = nullptr;
   ClassGetFieldFromNameFn class_get_field_from_name = nullptr;
   ClassGetFieldsFn class_get_fields = nullptr;
   ClassGetTypeFn class_get_type = nullptr;
@@ -135,6 +141,9 @@ struct Api {
     ok &= load(array_length, "il2cpp_array_length");
 
     // Optional helpers (resolved best-effort)
+    load(class_get_methods, "il2cpp_class_get_methods");
+    load(method_get_param_count, "il2cpp_method_get_param_count");
+    load(method_get_param, "il2cpp_method_get_param");
     load(image_get_class_count, "il2cpp_image_get_class_count");
     load(image_get_class, "il2cpp_image_get_class");
     load(class_get_parent, "il2cpp_class_get_parent");

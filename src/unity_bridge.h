@@ -119,6 +119,8 @@ class UnityBridge {
   const il2cpp::MethodInfo* mCtrlEnsureBounds_ = nullptr;
   const il2cpp::MethodInfo* mCtrlSetOrthoSize_ = nullptr;
   size_t offCtrlBounds_ = 0;
+  size_t offCtrlTarget_ = 0;
+  size_t offCtrlModelSize_ = 0;
   size_t offCtrlMinOrtho_ = 0;
   size_t offCtrlMaxOrtho_ = 0;
   size_t offCtrlLock_ = 0;
@@ -126,6 +128,7 @@ class UnityBridge {
 
   il2cpp::Il2CppObject* activeController_ = nullptr;
   il2cpp::Il2CppObject* activeCamera_ = nullptr;
+  bool loggedBoundsOnce_ = false;
 
   // Cross-thread shared state
   mutable std::mutex snapshotMutex_;

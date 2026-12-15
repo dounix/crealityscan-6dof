@@ -675,7 +675,7 @@ long NavlibController::SetViewFrustum(const navlib::frustum_t& frustum) {
 long NavlibController::GetModelExtents(navlib::box_t& extents) const {
   const CameraSnapshot snap = GetEffectiveSnapshot();
   if (!snap.valid || !snap.modelBBox.valid) {
-    extents = {{-50.0, -50.0, -50.0}, {50.0, 50.0, 50.0}};
+    extents = {{-0.25, -0.25, -0.25}, {0.25, 0.25, 0.25}};
     return 0;
   }
   const AABB boxNav = UnityAABBToNavLib(snap.modelBBox);
@@ -705,8 +705,8 @@ long NavlibController::SetSelectionTransform(const navlib::matrix_t& matrix) {
 }
 
 long NavlibController::GetUnitsToMeters(double& meters) const {
-  // CrealityScan 3D scan units are millimeters.
-  meters = 0.001;
+  // Unity scene units in CrealityScan are meters.
+  meters = 1.0;
   return 0;
 }
 

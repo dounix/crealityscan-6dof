@@ -281,8 +281,31 @@ void UnityBridge::ResolveUnitySymbolsOnMainThread() {
   if (clsObject_) {
     mObjectOpImplicitBool_ =
         api_.class_get_method_from_name(clsObject_, "op_Implicit", 1);
-    mObjectFindObjectsOfType_ =
-        api_.class_get_method_from_name(clsObject_, "FindObjectsOfType", 1);
+    // Pick exact UnityEngine.Object.FindObjectsOfType(System.Type) overload
+    // (avoiding generic FindObjectsOfType<T>(bool) which also has 1 param).
+    if (api_.class_get_methods && api_.method_get_param_count &&
+        api_.method_get_param && api_.type_get_name) {
+      void* iter = nullptr;
+      while (const il2cpp::MethodInfo* m =
+                 api_.class_get_methods(clsObject_, &iter)) {
+        const char* mn = api_.method_get_name(m);
+        if (!mn || std::strcmp(mn, "FindObjectsOfType") != 0) continue;
+        if (api_.method_get_param_count(m) != 1) continue;
+        const il2cpp::Il2CppType* pt = api_.method_get_param(m, 0);
+        if (!pt) continue;
+        char* tn = api_.type_get_name(pt);
+        const bool isSysType = (tn && std::strcmp(tn, "System.Type") == 0);
+        if (tn && api_.free_fn) api_.free_fn(tn);
+        if (isSysType) {
+          mObjectFindObjectsOfType_ = m;
+          break;
+        }
+      }
+    }
+    if (!mObjectFindObjectsOfType_) {
+      mObjectFindObjectsOfType_ =
+          api_.class_get_method_from_name(clsObject_, "FindObjectsOfType", 1);
+    }
   }
   if (clsComponent_) {
     mComponentGetTransform_ =
@@ -378,6 +401,8 @@ void UnityBridge::ResolveUnitySymbolsOnMainThread() {
       }
     };
     probeField("_bounds", offCtrlBounds_);
+    probeField("target", offCtrlTarget_);
+    probeField("_modelSize", offCtrlModelSize_);
     probeField("minOrthoSize", offCtrlMinOrtho_);
     probeField("maxOrthoSize", offCtrlMaxOrtho_);
     probeField("_lock", offCtrlLock_);
@@ -469,10 +494,12 @@ il2cpp::Il2CppObject* UnityBridge::GetCameraFromController(
 }
 
 il2cpp::Il2CppObject* UnityBridge::ResolveActiveCamera() {
-  // Prefer camera belonging to the active CameraControllerBase
+  // Prefer camera belonging to the active CameraControllerBase.
+  // Note: CrealityScan's CameraControl component may have Behaviour.enabled ==
+  // false (driven externally by CameraControlService), so check the attached
+  // Camera's activeAndEnabled state rather than the controller's enabled flag.
   if (activeController_) {
-    if (IsUnityObjectAlive(activeController_) &&
-        IsBehaviourActiveAndEnabled(activeController_)) {
+    if (IsUnityObjectAlive(activeController_)) {
       il2cpp::Il2CppObject* ctrlCam = GetCameraFromController(activeController_);
       if (ctrlCam && IsBehaviourActiveAndEnabled(ctrlCam)) {
         return ctrlCam;
@@ -495,19 +522,22 @@ il2cpp::Il2CppObject* UnityBridge::ResolveActiveCamera() {
           origInvoke_(mObjectFindObjectsOfType_, nullptr, args, &exc));
       if (!exc && arr) {
         const uint32_t len = api_.array_length(arr);
+        LOG_DBG("FindObjectsOfType(CameraControllerBase) count=%u", len);
         auto** elems = reinterpret_cast<il2cpp::Il2CppObject**>(
             reinterpret_cast<uint8_t*>(arr) + 32);
         for (uint32_t i = 0; i < len && i < 32; ++i) {
           il2cpp::Il2CppObject* c = elems[i];
           if (!c || !IsReadable(c, 16)) continue;
-          if (!IsUnityObjectAlive(c) || !IsBehaviourActiveAndEnabled(c)) {
-            continue;
-          }
-          il2cpp::Il2CppObject* cam = GetCameraFromController(c);
+          const bool alive = IsUnityObjectAlive(c);
+          const bool enabled = alive && IsBehaviourActiveAndEnabled(c);
+          il2cpp::Il2CppObject* cam = alive ? GetCameraFromController(c) : nullptr;
+          const char* cname = api_.class_get_name(api_.object_get_class(c));
+          LOG_DBG("  ctrl[%u]=%p (%s) alive=%d enabled=%d cam=%p", i,
+                  static_cast<void*>(c), cname ? cname : "?", alive ? 1 : 0,
+                  enabled ? 1 : 0, static_cast<void*>(cam));
           if (cam && IsBehaviourActiveAndEnabled(cam)) {
             activeController_ = c;
-            const char* cname =
-                api_.class_get_name(api_.object_get_class(c));
+            loggedBoundsOnce_ = false;
             LOG_INF("Discovered active CameraControllerBase=%p (%s) cam=%p",
                     static_cast<void*>(c), cname ? cname : "?",
                     static_cast<void*>(cam));
@@ -735,6 +765,48 @@ bool UnityBridge::ReadCameraState(il2cpp::Il2CppObject* camObj,
                              b.center.y + b.extents.y,
                              b.center.z + b.extents.z};
       }
+    }
+
+    // Fallback: if _bounds is empty, use target Transform position + _modelSize
+    if (!out.modelBBox.valid && offCtrlTarget_ != 0 && mTransformGetPosition_) {
+      auto* tgtObj = *reinterpret_cast<il2cpp::Il2CppObject* const*>(
+          base + offCtrlTarget_);
+      if (tgtObj && IsReadable(tgtObj, 16) && IsUnityObjectAlive(tgtObj)) {
+        il2cpp::Il2CppObject* tgtXform = tgtObj;
+        if (api_.object_get_class(tgtObj) != clsTransform_ &&
+            mComponentGetTransform_) {
+          tgtXform = origInvoke_(mComponentGetTransform_, tgtObj, nullptr, &exc);
+          if (exc) tgtXform = nullptr;
+        }
+        if (tgtXform && IsUnityObjectAlive(tgtXform)) {
+          il2cpp::Vector3f tpos{};
+          auto* r = origInvoke_(mTransformGetPosition_, tgtXform, nullptr, &exc);
+          if (!exc && UnboxValue(api_, r, tpos) && std::isfinite(tpos.x)) {
+            float half = 50.0f;
+            if (offCtrlModelSize_ != 0) {
+              const float ms =
+                  *reinterpret_cast<const float*>(base + offCtrlModelSize_);
+              if (std::isfinite(ms) && ms > 1e-3f) half = ms * 0.5f;
+            }
+            out.modelBBox.valid = true;
+            out.modelBBox.min = {tpos.x - half, tpos.y - half, tpos.z - half};
+            out.modelBBox.max = {tpos.x + half, tpos.y + half, tpos.z + half};
+          }
+        }
+      }
+    }
+
+    if (!loggedBoundsOnce_ && out.modelBBox.valid) {
+      loggedBoundsOnce_ = true;
+      const Vec3 c = (out.modelBBox.min + out.modelBBox.max) * 0.5;
+      const Vec3 e = (out.modelBBox.max - out.modelBBox.min) * 0.5;
+      LOG_INF(
+          "CameraControllerBase bounds: center=(%.2f, %.2f, %.2f) "
+          "extents=(%.2f, %.2f, %.2f) camPos=(%.2f, %.2f, %.2f) ortho=%d "
+          "size=%.2f",
+          c.x, c.y, c.z, e.x, e.y, e.z, out.cam.position.x, out.cam.position.y,
+          out.cam.position.z, out.cam.isOrthographic ? 1 : 0,
+          out.cam.orthoSize);
     }
   }
   return true;
