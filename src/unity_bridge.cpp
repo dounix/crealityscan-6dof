@@ -494,24 +494,37 @@ il2cpp::Il2CppObject* UnityBridge::GetCameraFromController(
 }
 
 il2cpp::Il2CppObject* UnityBridge::ResolveActiveCamera() {
-  // Prefer camera belonging to the active CameraControllerBase.
-  // Note: CrealityScan's CameraControl component may have Behaviour.enabled ==
-  // false (driven externally by CameraControlService), so check the attached
-  // Camera's activeAndEnabled state rather than the controller's enabled flag.
+  // Prefer camera belonging to the cached CameraControllerBase, as long as
+  // both the controller and its attached Camera are still alive and active.
+  // If the user switches views/modes and the old camera is disabled, clear
+  // activeController_ immediately so we re-discover the new active controller.
+  il2cpp::Il2CppObject* fallbackCtrlCam = nullptr;
   if (activeController_) {
-    if (IsUnityObjectAlive(activeController_)) {
+    if (IsReadable(activeController_, 16) &&
+        IsUnityObjectAlive(activeController_)) {
       il2cpp::Il2CppObject* ctrlCam = GetCameraFromController(activeController_);
       if (ctrlCam && IsBehaviourActiveAndEnabled(ctrlCam)) {
-        return ctrlCam;
+        if (IsBehaviourActiveAndEnabled(activeController_)) {
+          return ctrlCam;
+        }
+        // Controller is alive with an active camera, but disabled; allow the
+        // periodic scan below to promote a newly-enabled controller if one exists.
+        fallbackCtrlCam = ctrlCam;
+      } else {
+        LOG_INF("Cached CameraControllerBase=%p camera became inactive; re-scanning",
+                static_cast<void*>(activeController_));
+        activeController_ = nullptr;
+        lastCtrlScanMs_ = 0;
       }
     } else {
       activeController_ = nullptr;
+      lastCtrlScanMs_ = 0;
     }
   }
 
-  // If no CameraControllerBase is cached yet, periodically query
-  // UnityEngine.Object.FindObjectsOfType(typeof(CameraControllerBase)).
-  if (!activeController_ && mObjectFindObjectsOfType_ &&
+  // Query UnityEngine.Object.FindObjectsOfType(typeof(CameraControllerBase))
+  // when no enabled controller is cached.
+  if ((!activeController_ || fallbackCtrlCam) && mObjectFindObjectsOfType_ &&
       typeCameraControllerBaseObj_) {
     const uint64_t nowMs = GetTickCount64();
     if (nowMs - lastCtrlScanMs_ >= 1000) {
@@ -525,27 +538,58 @@ il2cpp::Il2CppObject* UnityBridge::ResolveActiveCamera() {
         LOG_DBG("FindObjectsOfType(CameraControllerBase) count=%u", len);
         auto** elems = reinterpret_cast<il2cpp::Il2CppObject**>(
             reinterpret_cast<uint8_t*>(arr) + 32);
+        il2cpp::Il2CppObject* bestCtrl = nullptr;
+        il2cpp::Il2CppObject* bestCam = nullptr;
+        int64_t bestScore = -1;
         for (uint32_t i = 0; i < len && i < 32; ++i) {
           il2cpp::Il2CppObject* c = elems[i];
           if (!c || !IsReadable(c, 16)) continue;
           const bool alive = IsUnityObjectAlive(c);
           const bool enabled = alive && IsBehaviourActiveAndEnabled(c);
           il2cpp::Il2CppObject* cam = alive ? GetCameraFromController(c) : nullptr;
+          const bool camActive = cam && IsBehaviourActiveAndEnabled(cam);
           const char* cname = api_.class_get_name(api_.object_get_class(c));
-          LOG_DBG("  ctrl[%u]=%p (%s) alive=%d enabled=%d cam=%p", i,
+          LOG_DBG("  ctrl[%u]=%p (%s) alive=%d enabled=%d cam=%p camActive=%d", i,
                   static_cast<void*>(c), cname ? cname : "?", alive ? 1 : 0,
-                  enabled ? 1 : 0, static_cast<void*>(cam));
-          if (cam && IsBehaviourActiveAndEnabled(cam)) {
-            activeController_ = c;
-            loggedBoundsOnce_ = false;
-            LOG_INF("Discovered active CameraControllerBase=%p (%s) cam=%p",
-                    static_cast<void*>(c), cname ? cname : "?",
-                    static_cast<void*>(cam));
-            return cam;
+                  enabled ? 1 : 0, static_cast<void*>(cam), camActive ? 1 : 0);
+          if (camActive) {
+            int32_t pw = 0, ph = 0;
+            if (mCameraGetPixelW_) {
+              auto* r = origInvoke_(mCameraGetPixelW_, cam, nullptr, &exc);
+              if (!exc) UnboxValue(api_, r, pw);
+            }
+            if (mCameraGetPixelH_) {
+              auto* r = origInvoke_(mCameraGetPixelH_, cam, nullptr, &exc);
+              if (!exc) UnboxValue(api_, r, ph);
+            }
+            const int64_t score =
+                (enabled ? 1000000000LL : 0LL) +
+                static_cast<int64_t>(pw) * static_cast<int64_t>(ph);
+            if (score > bestScore) {
+              bestScore = score;
+              bestCtrl = c;
+              bestCam = cam;
+            }
           }
+        }
+        if (bestCtrl && bestCam) {
+          if (bestCtrl != activeController_) {
+            activeController_ = bestCtrl;
+            loggedBoundsOnce_ = false;
+            const char* cname =
+                api_.class_get_name(api_.object_get_class(bestCtrl));
+            LOG_INF("Discovered active CameraControllerBase=%p (%s) cam=%p",
+                    static_cast<void*>(bestCtrl), cname ? cname : "?",
+                    static_cast<void*>(bestCam));
+          }
+          return bestCam;
         }
       }
     }
+  }
+
+  if (fallbackCtrlCam) {
+    return fallbackCtrlCam;
   }
 
   // Next, scan Camera.allCameras for an active 3D viewport camera
@@ -736,11 +780,11 @@ bool UnityBridge::ReadCameraState(il2cpp::Il2CppObject* camObj,
   out.cam.maxOrthoSize = 1e6;
   out.modelBBox.valid = false;
 
-  if (ctrlObj && IsUnityObjectAlive(ctrlObj)) {
+  if (ctrlObj && IsReadable(ctrlObj, 16) && IsUnityObjectAlive(ctrlObj) &&
+      GetCameraFromController(ctrlObj) == camObj) {
     auto* base = reinterpret_cast<const uint8_t*>(ctrlObj);
-    if (offCtrlLock_ != 0) {
-      out.locked = (*reinterpret_cast<const uint8_t*>(base + offCtrlLock_)) != 0;
-    }
+    // Note: intentionally do not gate SpaceMouse input on CameraControllerBase._lock,
+    // which CrealityScan sets when the mouse leaves the 3D viewport or a UI panel is active.
     if (offCtrlMinOrtho_ != 0) {
       const float v = *reinterpret_cast<const float*>(base + offCtrlMinOrtho_);
       if (std::isfinite(v) && v > 0.0f) out.cam.minOrthoSize = v;
